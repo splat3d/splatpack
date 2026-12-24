@@ -1,0 +1,64 @@
+namespace splatpack.cluster
+
+/// Repeatable noise in 0..1.
+fn noise(count: u64, seed: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    let s = seed
+    for _ in 0..count {
+        s = s.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        out.push((s >> 40).to_f32() / 16777216.0f32)
+    }
+    out
+}
+
+fn distance(a: [f32], b: [f32]) -> f64 {
+    let sum = 0.0
+    for d in 0..a.len() {
+        let gap = a[d].to_f64() - b[d].to_f64()
+        sum += gap * gap
+    }
+    sum
+}
+
+test "the vector search picks a centre as close as brute force does" {
+    let dims = 45u64
+    let k = 128u64
+    let rows = noise(500 * dims, 7)
+    let centers = noise(k * dims, 11)
+    let grouped: Vec<f32> = Vec.filled(k * dims, 0.0f32)
+    let bias: Vec<f32> = Vec.filled(k, 0.0f32)
+    let labels: Vec<u16> = Vec.filled(500, 0u16)
+    regroup(centers, dims, mut grouped, mut bias)
+    assign(rows, dims, grouped, bias, mut labels)
+
+    for i in 0..500u64 {
+        let row = rows.view_of()[i * dims..(i + 1) * dims]
+        let nearest = std.f64.INFINITY
+        for c in 0..k {
+            nearest = std.f64.min(nearest, distance(row, centers.view_of()[c * dims..(c + 1) * dims]))
+        }
+        let c = labels[i].to_u64()
+        assert distance(row, centers.view_of()[c * dims..(c + 1) * dims]) <= nearest + 0.00001
+    }
+}
+
+test "well separated groups are recovered exactly" {
+    let dims = 9u64
+    let k = 64u64
+    let rows = noise(k * 20 * dims, 3)
+    for i in 0..(k * 20) {
+        for d in 0..dims {
+            let corner = if (i % k >> (d % 6)) % 2 == 1 { 100.0f32 } else { 0.0f32 }
+            rows[i * dims + d] = rows[i * dims + d] * 0.01f32 + corner
+        }
+    }
+    // Seeds are spread evenly, so sort the rows by group first.
+    let sorted: Vec<f32> = Vec.with_capacity<f32>(rows.len())
+    for g in 0..k {
+        for r in 0..20u64 {
+            for d in 0..dims { sorted.push(rows[(r * k + g) * dims + d]) }
+        }
+    }
+    let found = fit(sorted, dims, k, 5)
+    for i in 0..(k * 20) { assert found.labels[i].to_u64() == i / 20 }
+}

@@ -1,0 +1,154 @@
+/// K-means over spherical-harmonic rows, laid out so one core does two 8-wide multiply-adds per cycle.
+///
+/// Minimising |x - c|^2 is the same as maximising x.c - |c|^2 / 2, which costs one multiply-add per
+/// coefficient. Centres are stored in groups of 64 so a row meets a whole group at once:
+///
+///   group g:  coefficient 0 of centres 0..64 | coefficient 1 of centres 0..64 | ...
+namespace splatpack.cluster
+
+pub const GROUP: u64 = 64
+const LANES: u64 = 8
+/// Rows scored against one group before moving on, so the group stays in the L1 cache.
+const BATCH: u64 = 64
+const HALF: f32 = 0.5f32
+
+/// The centres (row-major, `dims` per centre) and the centre index of every row.
+pub struct Clusters { centers: Vec<f32>, labels: Vec<u16> }
+
+/// Runs `rounds` of assign-then-average on `rows` (row-major, `dims` per row).
+///
+/// Seeds are evenly spaced rows. Rows arrive in Morton order, so the seeds cover the space, and the
+/// same scene always gives the same file.
+pub fn fit(rows: [f32], dims: u64, k: u64, rounds: u64) -> Clusters requires dims > 0 && k > 0 && k % GROUP == 0 {
+    let n = rows.len() / dims
+    let centers: Vec<f32> = Vec.filled(k * dims, 0.0f32)
+    for c in 0..k {
+        let row = c * n / k
+        for d in 0..dims { centers[c * dims + d] = rows[row * dims + d] }
+    }
+
+    let labels: Vec<u16> = Vec.filled(n, 0u16)
+    let grouped: Vec<f32> = Vec.filled(k * dims, 0.0f32)
+    let bias: Vec<f32> = Vec.filled(k, 0.0f32)
+    for _ in 0..rounds {
+        regroup(centers, dims, mut grouped, mut bias)
+        assign(rows, dims, grouped, bias, mut labels)
+        average(rows, dims, labels, mut centers)
+    }
+
+    Clusters { centers, labels }
+}
+
+/// Copies the centres into groups of 64 and works out each centre's -|c|^2 / 2.
+fn regroup(centers: [f32], dims: u64, mut grouped: [f32], mut bias: [f32]) {
+    for c in 0..bias.len() {
+        let base = c / GROUP * GROUP * dims + c % GROUP
+        let norm = 0.0f32
+        for d in 0..dims {
+            let x = centers[c * dims + d]
+            grouped[base + d * GROUP] = x
+            norm += x * x
+        }
+        bias[c] = -HALF * norm
+    }
+}
+
+/// The best score so far in each vector lane, and which vector of centres it came from.
+@derive(Copy)
+struct Best { score: simd<f32, 8>, vector: simd<u32, 8> }
+
+/// Writes the nearest centre of every row into `labels`.
+fn assign(rows: [f32], dims: u64, grouped: [f32], bias: [f32], mut labels: [u16]) {
+    let n = labels.len()
+    let groups = bias.len() / GROUP
+    let none = Best { score: std.simd.f32x8.splat(std.f32.NEG_INFINITY), vector: std.simd.u32x8.splat(0u32) }
+    let first = 0u64
+    while first < n {
+        let count = std.num.min(BATCH, n - first)
+        let best: [Best; 64] = [none; 64]
+        for g in 0..groups {
+            let group = grouped[g * GROUP * dims..(g + 1) * GROUP * dims]
+            let offsets = bias[g * GROUP..(g + 1) * GROUP]
+            let vector = (g * GROUP / LANES).to_u32()
+            for i in 0..count {
+                let row = rows[(first + i) * dims..(first + i + 1) * dims]
+                best[i] = score_group(row, group, offsets, vector, best[i])
+            }
+        }
+        for i in 0..count { labels[first + i] = winner(best[i]) }
+        first += count
+    }
+}
+
+/// Scores one row against the 64 centres of one group.
+@inline(always)
+fn score_group(row: [f32], group: [f32], offsets: [f32], vector: u32, before: Best) -> Best {
+    let s0 = std.simd.f32x8.load_slice(offsets, 0)
+    let s1 = std.simd.f32x8.load_slice(offsets, 8)
+    let s2 = std.simd.f32x8.load_slice(offsets, 16)
+    let s3 = std.simd.f32x8.load_slice(offsets, 24)
+    let s4 = std.simd.f32x8.load_slice(offsets, 32)
+    let s5 = std.simd.f32x8.load_slice(offsets, 40)
+    let s6 = std.simd.f32x8.load_slice(offsets, 48)
+    let s7 = std.simd.f32x8.load_slice(offsets, 56)
+    for d in 0..row.len() {
+        let x = std.simd.f32x8.splat(row[d])
+        let c = group[d * GROUP..(d + 1) * GROUP]
+        s0 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(c, 0), s0)
+        s1 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(c, 8), s1)
+        s2 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(c, 16), s2)
+        s3 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(c, 24), s3)
+        s4 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(c, 32), s4)
+        s5 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(c, 40), s5)
+        s6 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(c, 48), s6)
+        s7 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(c, 56), s7)
+    }
+
+    let b = keep(before, s0, vector)
+    b = keep(b, s1, vector + 1)
+    b = keep(b, s2, vector + 2)
+    b = keep(b, s3, vector + 3)
+    b = keep(b, s4, vector + 4)
+    b = keep(b, s5, vector + 5)
+    b = keep(b, s6, vector + 6)
+    keep(b, s7, vector + 7)
+}
+
+@inline(always)
+fn keep(b: Best, score: simd<f32, 8>, vector: u32) -> Best {
+    let better = score > b.score
+    Best {
+        score: std.simd.f32x8.select(better, score, b.score)
+        vector: std.simd.u32x8.select(better, std.simd.u32x8.splat(vector), b.vector)
+    }
+}
+
+fn winner(b: Best) -> u16 {
+    let scores = std.simd.f32x8.to_array(b.score)
+    let vectors = std.simd.u32x8.to_array(b.vector)
+    let lane = 0u64
+    for l in 1..LANES {
+        if scores[l] > scores[lane] { lane = l }
+    }
+    (vectors[lane].to_u64() * LANES + lane).to_u16()
+}
+
+/// Moves each centre to the mean of its rows. A centre that lost all its rows stays where it was.
+fn average(rows: [f32], dims: u64, labels: [u16], mut centers: [f32]) {
+    let k = centers.len() / dims
+    let sums: Vec<f32> = Vec.filled(centers.len(), 0.0f32)
+    let counts: Vec<u32> = Vec.filled(k, 0u32)
+    for i in 0..labels.len() {
+        let c = labels[i].to_u64()
+        counts[c] += 1
+        let row = rows[i * dims..(i + 1) * dims]
+        let sum = sums.items.slice_mut(c * dims, (c + 1) * dims)
+        for d in 0..dims { sum[d] += row[d] }
+    }
+
+    for c in 0..k {
+        if counts[c] == 0 { continue }
+        let scale = 1.0f32 / counts[c].to_f32()
+        for d in 0..dims { centers[c * dims + d] = sums[c * dims + d] * scale }
+    }
+}

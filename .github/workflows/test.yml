@@ -1,0 +1,64 @@
+# Builds the packer from a clean machine, runs its tests, then packs made-up
+# scenes and reads them back with splat-transform (test/roundtrip.py).
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.22" # the toolchain package.blood names
+
+jobs:
+  test:
+    name: ${{ matrix.blood }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            blood: linux-x86_64
+            sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+          - os: ubuntu-24.04-arm
+            blood: linux-arm64
+            sha256: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+          - os: macos-15
+            blood: macos-arm64
+            sha256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install libwebp and Clang (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy clang libwebp-dev
+
+      - name: Install libwebp (macOS)
+        if: runner.os == 'macOS'
+        run: brew install webp
+
+      - name: Install Blood
+        run: |
+          file="blood-$BLOOD_VERSION-${{ matrix.blood }}.tar.gz"
+          curl -fsSLO --retry 3 "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$file"
+          echo "${{ matrix.sha256 }}  $file" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood" && tar -xzf "$file" -C "$RUNNER_TEMP/blood" && rm "$file"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Test and build
+        run: |
+          blood pkg fetch && blood check
+          git diff --exit-code package.lock
+          blood test --frozen
+          blood build splatpack.main --frozen -o splatpack
+
+      - name: Pack, then read back with splat-transform
+        run: python3 test/roundtrip.py ./splatpack

@@ -1,0 +1,72 @@
+/// Puts splats in Morton (Z-curve) order, so neighbours in the file are neighbours in space.
+namespace splatpack.morton
+
+const AXIS_BITS: u64 = 21
+const AXIS_CELLS: f32 = 2097151.0f32
+const DIGIT_BITS: u64 = 11
+const DIGITS: u64 = 2048
+const PASSES: u64 = 6
+const TASK_ROWS: u64 = 65536
+
+@derive(Copy)
+struct Keyed { key: u64, row: u32 }
+
+/// The row numbers of `xyz` (three floats per row) in Morton order.
+pub fn order(xyz: [f32], low: [f32; 3], high: [f32; 3]) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n = xyz.len() / 3
+    let scale: [f32; 3] = [0.0f32; 3]
+    for a in 0..3u64 {
+        let span = high[a] - low[a]
+        scale[a] = if span > 0.0f32 { AXIS_CELLS / span } else { 0.0f32 }
+    }
+
+    let keyed: Vec<Keyed> = Vec.filled(n, Keyed { key: 0, row: 0 })
+    std.tasks.par_for_chunks_mut(mut keyed, TASK_ROWS) { task, mut part =>
+        for i in 0..part.len() {
+            let row = task * TASK_ROWS + i
+            let key = 0u64
+            for a in 0..3u64 {
+                let cell = std.f32.clamp((xyz[row * 3 + a] - low[a]) * scale[a], 0.0f32, AXIS_CELLS)
+                key = key | (spread(cell.to_u64()) << a)
+            }
+            part[i] = Keyed { key, row: row.to_u32() }
+        }
+    }
+
+    sort(mut keyed)
+    let rows: Vec<u32> = Vec.with_capacity<u32>(n)
+    for k in keyed { rows.push(k.row) }
+    rows
+}
+
+/// Leaves two empty bits after each of the low 21 bits: abc -> a00b00c.
+fn spread(v: u64) -> u64 {
+    let x = v & 0x1fffffu64
+    x = (x | x << 32) & 0x1f00000000ffffu64
+    x = (x | x << 16) & 0x1f0000ff0000ffu64
+    x = (x | x << 8) & 0x100f00f00f00f00fu64
+    x = (x | x << 4) & 0x10c30c30c30c30c3u64
+    (x | x << 2) & 0x1249249249249249u64
+}
+
+/// Radix sort, 11 bits at a time.
+fn sort(mut items: Vec<Keyed>) {
+    let spare: Vec<Keyed> = Vec.filled(items.len(), Keyed { key: 0, row: 0 })
+    for pass in 0..PASSES {
+        let shift = pass * DIGIT_BITS
+        let next: Vec<u64> = Vec.filled(DIGITS, 0u64)
+        for k in items { next[(k.key >> shift) & (DIGITS - 1)] += 1 }
+        let total = 0u64
+        for d in 0..DIGITS {
+            let count = next[d]
+            next[d] = total
+            total += count
+        }
+        for k in items {
+            let digit = (k.key >> shift) & (DIGITS - 1)
+            spare[next[digit]] = k
+            next[digit] += 1
+        }
+        std.mem.swap(mut items, mut spare)
+    }
+}

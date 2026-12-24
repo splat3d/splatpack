@@ -1,0 +1,12 @@
+Package {
+    name: "splatpack"
+    version: "0.1.0"
+    entry: "splatpack.main"
+    deps: [Dep { name: "zip", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["pack_webp"]
+        common: Link { c_sources: ["webp.c"], libs: ["webp"] }
+        macos: Link { c_flags: ["-I/opt/homebrew/include"], ld_flags: ["-L/opt/homebrew/lib"] }
+    }
+    toolchain: "0.0.22"
+}

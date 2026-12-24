@@ -1,0 +1,362 @@
+/// Writes a SOG version 2 file: seven lossless WebP images and a `meta.json` in a zip.
+/// Format: https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog-v2/
+///
+///   rows -> Morton order -> positions, rotations, scales, colours  (one texel per splat)
+///                        -> 64 chunks -> k-means per chunk          (palette + one label per splat)
+namespace splatpack.sog
+
+const CHANNELS: u64 = 4
+const OPAQUE: u8 = 255
+const BYTE_MAX: f32 = 255.0f32
+const WORD_MAX: f32 = 65535.0f32
+const ROOT_TWO: f32 = 1.4142135f32
+const QUAT_TAG: u64 = 252
+const TASK_ROWS: u64 = 16384
+
+const POSITION: [str; 3] = ["x", "y", "z"]
+const TURN: [str; 4] = ["rot_0", "rot_1", "rot_2", "rot_3"]
+const SIZE: [str; 3] = ["scale_0", "scale_1", "scale_2"]
+const COLOUR: [str; 3] = ["f_dc_0", "f_dc_1", "f_dc_2"]
+const OPACITY: [str; 1] = ["opacity"]
+
+/// The palette holds at most 65,536 entries, 64 to a row of the image.
+const PALETTE_ROW: u64 = 64
+const MAX_CHUNKS: u64 = 64
+const SPLATS_PER_KILO: u64 = 1024
+const ROUNDS: u64 = 10
+
+pub enum Failed { Webp { name: str } }
+
+/// `libwebp`, through the small wrapper in `webp.c`.
+pub shareable extern service Webp {
+    fn pack(rgba: [u8], width: u32, height: u32, mut out: [u8]) -> u64 = "pack_webp"
+}
+
+struct Image { name: str, width: u64, height: u64, pixels: Vec<u8> }
+struct Packed { name: str, bytes: Vec<u8> }
+struct Palette { bands: u64, count: u64, book: Vec<f32>, centers: Image, labels: Image }
+
+pub fn encode(file: [u8], layout: splatpack.ply.Layout) -> Vec<u8>
+    needs { std.tasks.Tasks, Webp, std.sys.Stdio } fails { splatpack.ply.Bad, Failed, zip.Error }
+{
+    let clock = Clock { last: std.perf.now_ns() }
+    let n = layout.count
+    let stride = layout.stride
+    let body = file[layout.body..layout.body + n * stride]
+
+    let rest_names = rest_columns(layout)?
+    let used = rest_names.clone()
+    for name in POSITION { used.push(name.clone()) }
+    for name in TURN { used.push(name.clone()) }
+    for name in SIZE { used.push(name.clone()) }
+    for name in COLOUR { used.push(name.clone()) }
+    used.push(OPACITY[0].clone())
+    layout.check_finite(body, used)?
+    clock.mark("check")
+
+    let unsorted = columns(body, stride, rows_in_file(n), layout.offsets(POSITION)?)
+    let (low, high) = bounds(unsorted)
+    let order = splatpack.morton.order(unsorted, low, high)
+    clock.mark("read and sort")
+
+    let width = round_up_4(std.u64.isqrt(n - 1) + 1)
+    let height = round_up_4((n + width - 1) / width)
+    let frame = Frame { width, height, splats: n }
+
+    let places = columns(body, stride, order, layout.offsets(POSITION)?)
+    let (mins, maxs) = to_log(mut places)
+    let turns = columns(body, stride, order, layout.offsets(TURN)?)
+    let sizes = columns(body, stride, order, layout.offsets(SIZE)?)
+    let colours = columns(body, stride, order, layout.offsets(COLOUR)?)
+    let opacity = columns(body, stride, order, layout.offsets(OPACITY)?)
+    let size_book = splatpack.codebook.fit(sizes)
+    let size_codes = splatpack.codebook.encode(sizes, size_book)
+    let colour_book = splatpack.codebook.fit(colours)
+    let colour_codes = splatpack.codebook.encode(colours, colour_book)
+
+    let images: Vec<Image> = []
+    images.push(position_image(frame, "means_l.webp", places, mins, maxs, 0))
+    images.push(position_image(frame, "means_u.webp", places, mins, maxs, 8))
+    images.push(turn_image(frame, turns))
+    images.push(code_image(frame, "scales.webp", size_codes, []))
+    images.push(code_image(frame, "sh0.webp", colour_codes, opacity))
+    clock.mark("positions, rotations, scales, colours")
+
+    let meta = std.bytes.Bytes.new()
+    meta.push_str("{\"version\":2,\"asset\":{\"generator\":\"splatpack\"},\"count\":${n}")
+    meta.push_str(",\"means\":{\"mins\":${list(mins)},\"maxs\":${list(maxs)},\"files\":[\"means_l.webp\",\"means_u.webp\"]}")
+    meta.push_str(",\"scales\":{\"codebook\":${list(size_book)},\"files\":[\"scales.webp\"]}")
+    meta.push_str(",\"quats\":{\"files\":[\"quats.webp\"]}")
+    meta.push_str(",\"sh0\":{\"codebook\":${list(colour_book)},\"files\":[\"sh0.webp\"]}")
+
+    let rest = layout.offsets(rest_names)?
+    if rest.len() > 0 {
+        let p = palette(body, stride, order, rest, frame)
+        meta.push_str(",\"shN\":{\"count\":${p.count},\"bands\":${p.bands},\"codebook\":${list(p.book)}")
+        meta.push_str(",\"files\":[\"shN_centroids.webp\",\"shN_labels.webp\"]}")
+        let Palette { centers, labels, .. } = move p
+        images.push(move centers)
+        images.push(move labels)
+        clock.mark("spherical-harmonic clustering")
+    }
+    meta.push_str("}")
+
+    let packed = std.tasks.par_map_dynamic(images, 1, squeeze)
+    let archive = zip.Archive.new()
+    for p in packed {
+        if p.bytes.len() == 0 { fail Failed.Webp { name: p.name.clone() } }
+        archive.put(p.name, p.bytes, .Stored)?
+    }
+    archive.put("meta.json", meta, .Stored)?
+    let out = archive.to_bytes()
+    clock.mark("webp and zip")
+    out
+}
+
+/// Prints how long each stage took.
+struct Clock { last: u64 }
+
+fn Clock.mark(mut c: Clock, stage: str) needs { std.sys.Stdio } {
+    let now = std.perf.now_ns()
+    std.sys.Stdio.eprintln("${(now - c.last) / 1000000} ms  ${stage}")
+    c.last = now
+}
+
+fn round_up_4(x: u64) -> u64 { (x + 3) / 4 * 4 }
+
+fn rows_in_file(n: u64) -> Vec<u32> {
+    let rows: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n { rows.push(i.to_u32()) }
+    rows
+}
+
+/// The chosen columns, row-major, in `order`.
+fn columns(body: [u8], stride: u64, order: [u32], offsets: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let wide = offsets.len()
+    let out: Vec<f32> = Vec.filled(order.len() * wide, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut out, TASK_ROWS * wide) { task, mut part =>
+        let from = task * TASK_ROWS
+        splatpack.ply.gather(body, stride, order[from..from + part.len() / wide], offsets, mut part)
+    }
+    out
+}
+
+fn bounds(xyz: [f32]) -> ([f32; 3], [f32; 3]) {
+    let low: [f32; 3] = [std.f32.INFINITY; 3]
+    let high: [f32; 3] = [std.f32.NEG_INFINITY; 3]
+    for i in 0..(xyz.len() / 3) {
+        for a in 0..3u64 {
+            low[a] = std.f32.min(low[a], xyz[i * 3 + a])
+            high[a] = std.f32.max(high[a], xyz[i * 3 + a])
+        }
+    }
+    (low, high)
+}
+
+/// Positions are stored as sign(x) * ln(|x| + 1), which keeps detail near the origin.
+fn to_log(mut xyz: [f32]) -> ([f32; 3], [f32; 3]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut xyz, TASK_ROWS * 3) { _, mut part =>
+        for i in 0..part.len() { part[i] = std.f32.copysign(std.f32.ln(std.f32.max(part[i], -part[i]) + 1.0f32), part[i]) }
+    }
+    bounds(xyz)
+}
+
+/// One coordinate as 16 bits of the way from the lowest to the highest.
+fn place(xyz: [f32], mins: [f32; 3], maxs: [f32; 3], i: u64, a: u64) -> u64 {
+    let span = maxs[a] - mins[a]
+    if span <= 0.0f32 { return 0 }
+    std.f32.clamp((xyz[i * 3 + a] - mins[a]) / span * WORD_MAX + 0.5f32, 0.0f32, WORD_MAX).to_u64()
+}
+
+fn low_byte(x: u64) -> u8 { (x & 255).to_u8() }
+fn to_byte(unit: f32) -> u8 { std.f32.clamp(unit * BYTE_MAX + 0.5f32, 0.0f32, BYTE_MAX).to_u8() }
+
+/// A rotation as its three smallest parts, with the index of the largest in the last byte.
+fn turn(q: [f32]) -> [u8; 4] {
+    let norm = std.f32.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if !(norm > 0.0f32) { return [128, 128, 128, QUAT_TAG.to_u8()] }
+
+    let big = 0u64
+    for c in 1..4u64 {
+        if std.f32.max(q[c], -q[c]) > std.f32.max(q[big], -q[big]) { big = c }
+    }
+    // q and -q are the same rotation, so make the dropped part positive.
+    let scale = std.f32.copysign(ROOT_TWO / norm, q[big])
+    let out: [u8; 4] = [0; 4]
+    let at = 0u64
+    for c in 0..4u64 {
+        if c == big { continue }
+        out[at] = to_byte(q[c] * scale * 0.5f32 + 0.5f32)
+        at += 1
+    }
+    out[3] = (QUAT_TAG + big).to_u8()
+    out
+}
+
+/// The size shared by every image with one texel per splat.
+@derive(Copy)
+struct Frame { width: u64, height: u64, splats: u64 }
+
+/// An opaque white image, which is also what texels past the last splat keep.
+fn Frame.blank(f: Frame, name: str) -> Image {
+    Image { name: name.clone(), width: f.width, height: f.height, pixels: Vec.filled(f.width * f.height * CHANNELS, OPAQUE) }
+}
+
+/// The texels of one task: which splat it starts at and how many it has.
+fn Frame.share(f: Frame, task: u64, bytes: u64) -> (u64, u64) {
+    let from = std.num.min(task * TASK_ROWS, f.splats)
+    (from, std.num.min(bytes / CHANNELS, f.splats - from))
+}
+
+fn put(mut part: [u8], texel: u64, rgba: [u8; 4]) {
+    for c in 0..CHANNELS { part[texel * CHANNELS + c] = rgba[c] }
+}
+
+/// One byte of each 16-bit coordinate: `shift` 0 for the low byte, 8 for the high one.
+fn position_image(f: Frame, name: str, places: [f32], mins: [f32; 3], maxs: [f32; 3], shift: u64) -> Image
+    needs { std.tasks.Tasks }
+{
+    let image = f.blank(name)
+    std.tasks.par_for_chunks_mut(mut image.pixels, TASK_ROWS * CHANNELS) { task, mut part =>
+        let (from, count) = f.share(task, part.len())
+        for t in 0..count {
+            let rgba: [u8; 4] = [OPAQUE; 4]
+            for a in 0..3u64 { rgba[a] = low_byte(place(places, mins, maxs, from + t, a) >> shift) }
+            put(mut part, t, rgba)
+        }
+    }
+    image
+}
+
+fn turn_image(f: Frame, turns: [f32]) -> Image needs { std.tasks.Tasks } {
+    let image = f.blank("quats.webp")
+    std.tasks.par_for_chunks_mut(mut image.pixels, TASK_ROWS * CHANNELS) { task, mut part =>
+        let (from, count) = f.share(task, part.len())
+        for t in 0..count { put(mut part, t, turn(turns[(from + t) * 4..(from + t) * 4 + 4])) }
+    }
+    image
+}
+
+/// Three codebook indices per splat, with opacity in the last byte when there is one.
+fn code_image(f: Frame, name: str, codes: [u8], opacity: [f32]) -> Image needs { std.tasks.Tasks } {
+    let image = f.blank(name)
+    std.tasks.par_for_chunks_mut(mut image.pixels, TASK_ROWS * CHANNELS) { task, mut part =>
+        let (from, count) = f.share(task, part.len())
+        for t in 0..count {
+            let i = from + t
+            let last = if opacity.len() > 0 { to_byte(1.0f32 / (1.0f32 + std.f32.exp(-opacity[i]))) } else { OPAQUE }
+            put(mut part, t, [codes[i * 3], codes[i * 3 + 1], codes[i * 3 + 2], last])
+        }
+    }
+    image
+}
+
+/// The palette, one texel per coefficient. The PLY keeps all red coefficients, then green, then blue.
+fn palette_image(f: Frame, codes: [u8], per_colour: u64) -> Image needs { std.tasks.Tasks } {
+    let image = f.blank("shN_centroids.webp")
+    std.tasks.par_for_chunks_mut(mut image.pixels, TASK_ROWS * CHANNELS) { task, mut part =>
+        let (from, count) = f.share(task, part.len())
+        for t in 0..count {
+            let at = (from + t) / per_colour * per_colour * 3 + (from + t) % per_colour
+            put(mut part, t, [codes[at], codes[at + per_colour], codes[at + 2 * per_colour], OPAQUE])
+        }
+    }
+    image
+}
+
+fn label_image(f: Frame, labels: [u16]) -> Image needs { std.tasks.Tasks } {
+    let image = f.blank("shN_labels.webp")
+    std.tasks.par_for_chunks_mut(mut image.pixels, TASK_ROWS * CHANNELS) { task, mut part =>
+        let (from, count) = f.share(task, part.len())
+        for t in 0..count {
+            let l = labels[from + t].to_u64()
+            put(mut part, t, [low_byte(l), low_byte(l >> 8), 0, OPAQUE])
+        }
+    }
+    image
+}
+
+/// The view-dependent colour columns: 9, 24 or 45 of them for 1, 2 or 3 bands, the most a SOG holds.
+fn rest_columns(layout: splatpack.ply.Layout) -> Vec<str> fails { splatpack.ply.Bad } {
+    let found = 0u64
+    for name in layout.names {
+        if name.starts_with("f_rest_") { found += 1 }
+    }
+    if found != 0 && found != 9 && found != 24 && found != 45 {
+        fail splatpack.ply.Bad.Header { why: "${found} f_rest columns, not 0, 9, 24 or 45" }
+    }
+
+    let out: Vec<str> = []
+    for i in 0..found { out.push("f_rest_${i}") }
+    out
+}
+
+/// Clusters each Morton chunk on its own, as 3dgsconverter does. Chunks are neighbourhoods, so a
+/// small palette per chunk fits well, and the chunks can run side by side.
+fn palette(body: [u8], stride: u64, order: [u32], rest: [u64], frame: Frame) -> Palette needs { std.tasks.Tasks } {
+    let n = order.len()
+    let dims = rest.len()
+    let chunks = std.num.clamp(n / SPLATS_PER_KILO, 1u64, MAX_CHUNKS)
+    let per_chunk = chunk_palette(n, chunks)
+    let size = (n + chunks - 1) / chunks
+    let starts: Vec<u64> = []
+    for c in 0..chunks {
+        if c * size < n { starts.push(c * size) }
+    }
+
+    let done = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let part = order[from..std.num.min(from + size, n)]
+        let rows: Vec<f32> = Vec.filled(part.len() * dims, 0.0f32)
+        splatpack.ply.gather(body, stride, part, rest, mut rows)
+        splatpack.cluster.fit(rows, dims, per_chunk, ROUNDS)
+    }
+
+    let count = done.len() * per_chunk
+    let centers: Vec<f32> = Vec.with_capacity<f32>(count * dims)
+    let labels: Vec<u16> = Vec.with_capacity<u16>(n)
+    for c in 0..done.len() {
+        for x in done[c].centers { centers.push(x) }
+        for l in done[c].labels { labels.push((c * per_chunk + l.to_u64()).to_u16()) }
+    }
+
+    let book = splatpack.codebook.fit(centers)
+    let codes = splatpack.codebook.encode(centers, book)
+    let per_colour = dims / 3
+    let sheet = Frame { width: PALETTE_ROW * per_colour, height: (count + PALETTE_ROW - 1) / PALETTE_ROW, splats: count * per_colour }
+    let bands = if per_colour == 15 { 3u64 } else if per_colour == 8 { 2u64 } else { 1u64 }
+    Palette {
+        bands
+        count
+        book
+        centers: palette_image(sheet, codes, per_colour)
+        labels: label_image(frame, labels)
+    }
+}
+
+/// Palette entries per chunk: 1,024 for a scene of 65,536 splats or more, in whole groups of 64.
+fn chunk_palette(n: u64, chunks: u64) -> u64 {
+    let kilo = 1u64
+    while kilo < MAX_CHUNKS && kilo * 2 * SPLATS_PER_KILO <= n { kilo = kilo * 2 }
+    let share = kilo * SPLATS_PER_KILO / chunks
+    std.num.max(1u64, share / splatpack.cluster.GROUP) * splatpack.cluster.GROUP
+}
+
+fn squeeze(image: Image) -> Packed needs { Webp } {
+    // Lossless WebP can grow noise slightly, so leave some room above the raw size.
+    let room = image.pixels.len() + image.pixels.len() / 16 + 4096
+    let out = Vec.zeroed_u8(room)
+    let used = Webp.pack(image.pixels, image.width.to_u32(), image.height.to_u32(), mut out)
+    out.truncate(used)
+    Packed { name: image.name.clone(), bytes: out }
+}
+
+fn list(xs: [f32]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0..xs.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("${xs[i]}")
+    }
+    out.push_str("]")
+    out.to_str() ?? ""
+}

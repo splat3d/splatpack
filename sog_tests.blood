@@ -1,0 +1,53 @@
+namespace splatpack.sog
+
+const HEADER: str = "ply\nformat binary_little_endian 1.0\nelement vertex 2\n"
+
+/// Two splats at different places, with `rest` view-dependent columns and `bad` in one column of the second.
+fn scene(rest: u64, column: str, bad: f32) -> std.bytes.Bytes {
+    let names: Vec<str> = ["x", "y", "z", "nx", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
+    for i in 0..rest { names.push("f_rest_${i}") }
+
+    let file = std.bytes.Bytes.new()
+    file.push_str(HEADER)
+    for name in names { file.push_str("property float ${name}\n") }
+    file.push_str("end_header\n")
+    for row in 0..2u64 {
+        for name in names {
+            let value = if row == 1 && name == column { bad } else { row.to_f32() + 0.5f32 }
+            file.push_u32_le(std.f32.to_bits(value))
+        }
+    }
+    file
+}
+
+/// What `encode` says about a scene: "" when it packs.
+fn verdict(file: [u8]) -> str needs { std.tasks.Tasks, Webp, std.sys.Stdio } {
+    try {
+        let _ = encode(file, splatpack.ply.parse(file)?)?
+        ""
+    } catch {
+        splatpack.ply.Bad.NotFinite { row, column } => "${column} ${row}",
+        splatpack.ply.Bad.Header { why } => why,
+        _ => "something else",
+    }
+}
+
+test "one value that isn't finite is refused, whatever column it is in" {
+    provide { std.tasks.PoolTasks, Webp, std.sys.Stdio.Null } {
+        for name in ["y", "f_dc_1", "f_rest_7", "scale_2", "opacity", "rot_1"] {
+            assert verdict(scene(9, name, std.f32.NAN)) == "${name} 1"
+            assert verdict(scene(9, name, std.f32.INFINITY)) == "${name} 1"
+        }
+    }
+}
+
+test "a column the SOG doesn't hold may be anything" {
+    provide { std.tasks.PoolTasks, Webp, std.sys.Stdio.Null } { assert verdict(scene(9, "nx", std.f32.NAN)) == "" }
+}
+
+test "only whole bands of view-dependent colour are packed" {
+    provide { std.tasks.PoolTasks, Webp, std.sys.Stdio.Null } {
+        for rest in [0u64, 9, 24, 45] { assert verdict(scene(rest, "", 0.0f32)) == "" }
+        for rest in [3u64, 44, 72] { assert verdict(scene(rest, "", 0.0f32)).starts_with("${rest} f_rest columns") }
+    }
+}

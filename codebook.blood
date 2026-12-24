@@ -1,0 +1,101 @@
+/// A 256-entry scalar codebook: one-dimensional k-means over sorted values.
+namespace splatpack.codebook
+
+pub const SIZE: u64 = 256
+const SAMPLE: u64 = 2000000
+const BINS: u64 = 4096
+const ROUNDS: u64 = 60
+const TASK_VALUES: u64 = 65536
+
+/// 256 ascending entries that keep the squared error low.
+pub fn fit(values: [f32]) -> Vec<f32> requires values.len() > 0 {
+    let step = std.num.max(1u64, values.len() / SAMPLE)
+    let sorted: Vec<f32> = Vec.with_capacity<f32>(values.len() / step + 1)
+    for i in 0..(values.len() / step) { sorted.push(values[i * step]) }
+    std.slice.sort_f32(mut sorted)
+
+    let n = sorted.len()
+    let sums: Vec<f64> = Vec.with_capacity<f64>(n + 1)
+    sums.push(0.0)
+    for i in 0..n { sums.push(sums[i] + sorted[i].to_f64()) }
+
+    let book = spread(sorted)
+    for _ in 0..ROUNDS {
+        let from = 0u64
+        for e in 0..SIZE {
+            let to = if e + 1 < SIZE { below(sorted, (book[e] + book[e + 1]) * 0.5f32) } else { n }
+            // `book[e + 1]` is still last round's value here, so every border uses the same round.
+            if to > from { book[e] = ((sums[to] - sums[from]) / (to - from).to_f64()).to_f32() }
+            from = std.num.max(from, to)
+        }
+    }
+    std.slice.sort_f32(mut book)
+    book
+}
+
+/// Starting entries, denser where values are dense. The best spacing for a fine quantiser follows the
+/// cube root of the density, which also leaves entries for the tails.
+fn spread(sorted: [f32]) -> Vec<f32> {
+    let low = sorted[0].to_f64()
+    let width = (sorted[sorted.len() - 1].to_f64() - low) / BINS.to_f64()
+    let book: Vec<f32> = Vec.with_capacity<f32>(SIZE)
+    if width <= 0.0 { return Vec.filled(SIZE, sorted[0]) }
+
+    let weight: Vec<f64> = Vec.with_capacity<f64>(BINS)
+    let total = 0.0
+    let from = 0u64
+    for b in 0..BINS {
+        let to = if b + 1 < BINS { below(sorted, (low + width * (b + 1).to_f64()).to_f32()) } else { sorted.len() }
+        let w = std.f64.cbrt((to - std.num.min(from, to)).to_f64())
+        weight.push(w)
+        total += w
+        from = to
+    }
+
+    let bin = 0u64
+    let passed = 0.0
+    for e in 0..SIZE {
+        let target = total * (e.to_f64() + 0.5) / SIZE.to_f64()
+        while bin + 1 < BINS && passed + weight[bin] < target {
+            passed += weight[bin]
+            bin += 1
+        }
+        let part = if weight[bin] > 0.0 { std.f64.clamp((target - passed) / weight[bin], 0.0, 1.0) } else { 0.5 }
+        book.push((low + width * (bin.to_f64() + part)).to_f32())
+    }
+    book
+}
+
+/// How many sorted values are below `x`.
+fn below(sorted: [f32], x: f32) -> u64 {
+    let lo = 0u64
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sorted[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The nearest entry for every value.
+pub fn encode(values: [f32], book: [f32]) -> Vec<u8> needs { std.tasks.Tasks } requires book.len() == SIZE {
+    let borders: Vec<f32> = Vec.with_capacity<f32>(SIZE)
+    for e in 0..(SIZE - 1) { borders.push((book[e] + book[e + 1]) * 0.5f32) }
+    borders.push(std.f32.INFINITY)
+
+    let out: Vec<u8> = Vec.zeroed_u8(values.len())
+    std.tasks.par_for_chunks_mut(mut out, TASK_VALUES) { task, mut part =>
+        for i in 0..part.len() {
+            let x = values[task * TASK_VALUES + i]
+            // Eight halvings of 256 borders.
+            let at = 0u64
+            let half = SIZE / 2
+            while half > 0 {
+                if borders[at + half - 1] < x { at += half }
+                half = half / 2
+            }
+            part[i] = at.to_u8()
+        }
+    }
+    out
+}

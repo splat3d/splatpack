@@ -1,0 +1,5 @@
+# What a build makes
+/splatpack
+/.blood/
+__pycache__/
+.DS_Store

@@ -1,0 +1,100 @@
+/// Reads the header of a binary PLY whose vertex columns are all 32-bit floats, as 3DGS trainers write.
+namespace splatpack.ply
+
+const FLOAT_BYTES: u64 = 4
+const MAX_HEADER: u64 = 65536
+const TASK_ROWS: u64 = 16384
+
+/// An f32 is infinite or not a number when all these bits are set.
+const EXPONENT: u32 = 0x7f800000
+
+pub enum Bad { Header { why: str }, Missing { column: str }, NotFinite { row: u64, column: str }, Truncated }
+
+/// Where the rows are. `names` are the float columns in file order.
+pub struct Layout { count: u64, stride: u64, body: u64, names: Vec<str> }
+
+pub fn parse(file: [u8]) -> Layout fails { Bad } {
+    let layout = Layout { count: 0, stride: 0, body: 0, names: [] }
+    let at = 0u64
+    let limit = std.num.min(file.len(), MAX_HEADER)
+    let in_vertex = false
+    let line_number = 0u64
+    while true {
+        let end = at
+        while end < limit && file[end] != '\n' { end += 1 }
+        if end >= limit { fail Bad.Header { why: "no end_header" } }
+
+        let line = std.text.from_utf8_slice(file[at..end]) ?? ""
+        at = end + 1
+        line_number += 1
+        if line_number == 1 && line != "ply" { fail Bad.Header { why: "not a PLY file" } }
+        if line == "end_header" { break }
+        if line.starts_with("format ") && line != "format binary_little_endian 1.0" {
+            fail Bad.Header { why: "only binary little-endian PLY is supported" }
+        }
+
+        let words = line.split(" ")
+        if words[0] == "element" && words.len() == 3 {
+            in_vertex = words[1] == "vertex"
+            if !in_vertex && layout.count == 0 { fail Bad.Header { why: "vertex must be the first element" } }
+            if in_vertex { layout.count = std.num.parse_u64(words[2]) ?? 0 }
+        }
+        if words[0] == "property" && in_vertex {
+            if words.len() != 3 || words[1] != "float" { fail Bad.Header { why: "every vertex column must be a float" } }
+            layout.names.push(words[2].clone())
+        }
+    }
+
+    layout.stride = layout.names.len() * FLOAT_BYTES
+    layout.body = at
+    if layout.count == 0 || layout.stride == 0 { fail Bad.Header { why: "no vertices" } }
+    if (file.len() - at) / layout.stride < layout.count { fail Bad.Truncated }
+    layout
+}
+
+/// Byte offset of a column inside a row.
+pub fn Layout.offset(l: Layout, name: str) -> u64 fails { Bad } {
+    for i in 0..l.names.len() {
+        if l.names[i] == name { return i * FLOAT_BYTES }
+    }
+    fail Bad.Missing { column: name.clone() }
+}
+
+pub fn Layout.offsets(l: Layout, names: [str]) -> Vec<u64> fails { Bad } {
+    let out: Vec<u64> = []
+    for name in names { out.push(l.offset(name)?) }
+    out
+}
+
+/// Refuses NaN and infinity in the named columns: one would spoil the codebook every splat shares.
+pub fn Layout.check_finite(l: Layout, body: [u8], names: [str]) needs { std.tasks.Tasks } fails { Bad } {
+    let columns = l.offsets(names)?
+    let wide = columns.len()
+    let none = l.count * wide
+    let starts: Vec<u64> = []
+    for task in 0..((l.count + TASK_ROWS - 1) / TASK_ROWS) { starts.push(task * TASK_ROWS) }
+
+    // Each task gives its first bad value, counted along the rows.
+    let found = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let first = none
+        for row in from..std.num.min(from + TASK_ROWS, l.count) {
+            for c in 0..wide {
+                let bits = std.bytes.load_u32_le(body, row * l.stride + columns[c])
+                if bits & EXPONENT == EXPONENT && first == none { first = row * wide + c }
+            }
+        }
+        first
+    }
+    for at in found {
+        if at < none { fail Bad.NotFinite { row: at / wide, column: names[at % wide].clone() } }
+    }
+}
+
+/// The chosen columns of the rows listed in `order`, row-major.
+pub fn gather(body: [u8], stride: u64, order: [u32], columns: [u64], mut out: [f32]) {
+    let wide = columns.len()
+    for i in 0..order.len() {
+        let row = body[order[i].to_u64() * stride..(order[i].to_u64() + 1) * stride]
+        for c in 0..wide { out[i * wide + c] = std.f32.from_bits(std.bytes.load_u32_le(row, columns[c])) }
+    }
+}

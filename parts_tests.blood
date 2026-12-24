@@ -1,0 +1,44 @@
+namespace splatpack.parts_tests
+
+test "a PLY header gives the row layout, and bad ones say why" {
+    let good = "ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty float y\nend_header\n12345678"
+    let layout = splatpack.ply.parse(good)?
+    assert layout.count == 1 && layout.stride == 8 && layout.body == good.len() - 8
+    assert layout.offset("y")? == 4
+
+    let short = "ply\nformat binary_little_endian 1.0\nelement vertex 2\nproperty float x\nend_header\n1234567"
+    assert try { let _ = splatpack.ply.parse(short)?; false } catch { splatpack.ply.Bad.Truncated => true, _ => false }
+    let ascii = "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nend_header\n1"
+    assert try { let _ = splatpack.ply.parse(ascii)?; false } catch { splatpack.ply.Bad.Header { .. } => true, _ => false }
+    // The rows of an element before the vertices would be read as splats.
+    let late = "ply\nformat binary_little_endian 1.0\nelement camera 1\nproperty float f\nelement vertex 1\nproperty float x\nend_header\n12345678"
+    assert try { let _ = splatpack.ply.parse(late)?; false } catch { splatpack.ply.Bad.Header { .. } => true, _ => false }
+    assert try { let _ = splatpack.ply.parse("not a ply")?; false } catch { splatpack.ply.Bad.Header { .. } => true, _ => false }
+}
+
+test "Morton order walks the eight corners of a cube in Z order" {
+    let xyz: Vec<f32> = []
+    // Corners from last to first, so the sort has to reverse them.
+    for i in 0..8u64 {
+        let corner = 7 - i
+        for a in 0..3u64 { xyz.push(if (corner >> a) % 2 == 1 { 1.0f32 } else { 0.0f32 }) }
+    }
+    let order = provide { std.tasks.PoolTasks } { splatpack.morton.order(xyz, [0.0f32; 3], [1.0f32; 3]) }
+    for i in 0..8u64 { assert order[i].to_u64() == 7 - i }
+}
+
+test "every value gets its nearest codebook entry" {
+    let values: Vec<f32> = []
+    let s = 5u64
+    for _ in 0..5000 {
+        s = s.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let x = (s >> 40).to_f32() / 16777216.0f32
+        values.push(x * x * x * 10.0f32 - 3.0f32)
+    }
+    let book = splatpack.codebook.fit(values)
+    let codes = provide { std.tasks.PoolTasks } { splatpack.codebook.encode(values, book) }
+    for i in 0..values.len() {
+        let chosen = std.f32.max(values[i] - book[codes[i].to_u64()], book[codes[i].to_u64()] - values[i])
+        for e in book { assert std.f32.max(values[i] - e, e - values[i]) >= chosen - 0.000001f32 }
+    }
+}
