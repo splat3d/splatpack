@@ -67,9 +67,9 @@ It exits with 1 and says why when the PLY
 ## How it works
 
 ```
- PLY ──> Morton order ──┬──> positions, rotations, scales, colours, opacity ──> 5 images ──┐
-                        │                                                                  ├──> zip
-                        └──> 64 chunks ──> k-means in each ──> palette + labels ──> 2 images ┘
+PLY ──> Morton order ─┬─> places, turns, sizes, colours ──> 5 images ─┐
+                      │                                               ├─> zip
+                      └─> 64 chunks ──> k-means ──────────> 2 images ─┘
 ```
 
 | File | What it does |
@@ -93,12 +93,12 @@ The same PLY gives the same SOG on every run, with any number of threads.
 ## Test
 
 ```bash
-blood test                             # the parts
-python3 test/roundtrip.py ./splatpack  # pack, read back with splat-transform, compare every value
+blood test
+python3 test/roundtrip.py ./splatpack
 ```
 
-The second needs Python 3.10 and Node. It reads the files back with PlayCanvas's own
-[splat-transform](https://github.com/playcanvas/splat-transform), not with code from here.
+The second needs Python 3.10 and Node. It packs made-up scenes, reads them back with PlayCanvas's own
+[splat-transform](https://github.com/playcanvas/splat-transform), and compares every value.
 
 ## Limits
 
